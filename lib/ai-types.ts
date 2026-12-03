@@ -4,6 +4,7 @@
 export type StatusType = 'on-track' | 'managed-risk' | 'escalation' | 'planned';
 
 export interface SummaryRow {
+  epicKey?: string;
   feature: string;
   description: string;
   status: StatusType;

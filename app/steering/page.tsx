@@ -62,6 +62,103 @@ function normalizeSprintRows(dive: EpicDeepDive, sprintNames: string[]): EpicDee
   return { ...dive, sprintProgress: progress };
 }
 
+function normalizeTitle(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+/** Find the matching EpicDeepDive index for an executiveSummary row. */
+function findMatchingDiveIndex(row: SummaryRow, dives: EpicDeepDive[]): number {
+  if (row.epicKey) {
+    return dives.findIndex((d) => d.epicKey === row.epicKey);
+  }
+
+  const featureTrimmed = row.feature.trim().toLowerCase();
+  if (!featureTrimmed) return -1;
+
+  // 1. Exact case-insensitive match on epicName
+  const exactIdx = dives.findIndex((d) => d.epicName.trim().toLowerCase() === featureTrimmed);
+  if (exactIdx !== -1) return exactIdx;
+
+  // 2. Row feature contains the epicKey
+  const keyIdx = dives.findIndex((d) => d.epicKey && row.feature.includes(d.epicKey));
+  if (keyIdx !== -1) return keyIdx;
+
+  // 3. Normalized alphanumeric equality or containment
+  const normFeature = normalizeTitle(row.feature);
+  if (!normFeature) return -1;
+
+  const normExactIdx = dives.findIndex((d) => normalizeTitle(d.epicName) === normFeature);
+  if (normExactIdx !== -1) return normExactIdx;
+
+  if (normFeature.length >= 4) {
+    const partialIdx = dives.findIndex((d) => {
+      const normDive = normalizeTitle(d.epicName);
+      return normDive.length >= 4 && (normFeature.includes(normDive) || normDive.includes(normFeature));
+    });
+    if (partialIdx !== -1) return partialIdx;
+  }
+
+  return -1;
+}
+
+/** Attach epicKey links to executiveSummary rows when loading unlinked AI or draft data. */
+function linkExecutiveSummaryToDives(summary: SummaryRow[], dives: EpicDeepDive[]): SummaryRow[] {
+  const usedKeys = new Set<string>();
+  const diveByKey = new Map(dives.map((d) => [d.epicKey, d]));
+
+  // Keep valid pre-existing links first
+  const linked: SummaryRow[] = summary.map((row) => {
+    if (row.epicKey && diveByKey.has(row.epicKey) && !usedKeys.has(row.epicKey)) {
+      usedKeys.add(row.epicKey);
+      return row;
+    }
+    return { ...row, epicKey: undefined };
+  });
+
+  // Match unlinked rows by name/key
+  const afterNameMatch = linked.map((row) => {
+    if (row.epicKey) return row;
+    const available = dives.filter((d) => !usedKeys.has(d.epicKey));
+    const idx = findMatchingDiveIndex(row, available);
+    if (idx !== -1) {
+      const matched = available[idx];
+      usedKeys.add(matched.epicKey);
+      return { ...row, epicKey: matched.epicKey };
+    }
+    return row;
+  });
+
+  // Same-index fallback when counts match and no rows had pre-existing links
+  const hadAnyLinks = summary.some((r) => Boolean(r.epicKey));
+  if (!hadAnyLinks && afterNameMatch.length === dives.length) {
+    return afterNameMatch.map((row, idx) => {
+      if (!row.epicKey && !usedKeys.has(dives[idx].epicKey)) {
+        usedKeys.add(dives[idx].epicKey);
+        return { ...row, epicKey: dives[idx].epicKey };
+      }
+      return row;
+    });
+  }
+
+  return afterNameMatch;
+}
+
+/** Reorder epicDeepDives to match the order of executiveSummary rows. */
+function syncDiveOrderWithSummary(summary: SummaryRow[], dives: EpicDeepDive[]): EpicDeepDive[] {
+  const remaining = [...dives];
+  const ordered: EpicDeepDive[] = [];
+
+  for (const row of summary) {
+    const idx = findMatchingDiveIndex(row, remaining);
+    if (idx !== -1) {
+      ordered.push(remaining[idx]);
+      remaining.splice(idx, 1);
+    }
+  }
+
+  return [...ordered, ...remaining];
+}
+
 /** Extract numeric sprint IDs from comma/space separated text or Jira sprint URLs. */
 function parseSprintIds(input: string): string[] {
   const ids = new Set<string>();
@@ -121,7 +218,14 @@ export default function SteeringPage() {
           if (Array.isArray(d.discoveredEpics)) setDiscoveredEpics(d.discoveredEpics);
           if (Array.isArray(d.selectedEpicKeys)) setSelectedEpicKeys(d.selectedEpicKeys);
           if (d.content) {
-            setContent(d.content);
+            const restored = d.content as SteeringContent;
+            setContent({
+              ...restored,
+              executiveSummary: linkExecutiveSummaryToDives(
+                restored.executiveSummary ?? [],
+                restored.epicDeepDives ?? []
+              ),
+            });
             setStep("analyzed");
           } else if (Array.isArray(d.discoveredEpics) && d.discoveredEpics.length > 0) {
             setStep("select-epics");
@@ -291,10 +395,15 @@ export default function SteeringPage() {
         const sNames: string[] = data.sprintNames ?? sprintNames;
         setSprintNames(sNames);
         setAllEpics(data.epics ?? allEpics);
+        const normalisedDives = (data.content.epicDeepDives as EpicDeepDive[]).map((d) =>
+          normalizeSprintRows(d, sNames)
+        );
         const normalised: SteeringContent = {
           ...data.content,
-          epicDeepDives: (data.content.epicDeepDives as EpicDeepDive[]).map((d) =>
-            normalizeSprintRows(d, sNames)
+          epicDeepDives: normalisedDives,
+          executiveSummary: linkExecutiveSummaryToDives(
+            (data.content.executiveSummary as SummaryRow[]) ?? [],
+            normalisedDives
           ),
         };
         setContent(normalised);
@@ -386,16 +495,17 @@ export default function SteeringPage() {
     const newDives = [...content.epicDeepDives, stub];
 
     // Automatically create a new row in executive summary for that epic
-    const alreadyInSummary = content.executiveSummary.some(
-      (r) =>
-        r.feature.toLowerCase().trim() === epicName.toLowerCase().trim() ||
-        (epicKey && r.feature.includes(epicKey))
-    );
+    const matchesTarget = (r: SummaryRow) =>
+      r.epicKey === epicKey ||
+      r.feature.toLowerCase().trim() === epicName.toLowerCase().trim() ||
+      (Boolean(epicKey) && r.feature.includes(epicKey));
+
+    const alreadyInSummary = content.executiveSummary.some(matchesTarget);
     const updatedSummary = alreadyInSummary
-      ? content.executiveSummary
+      ? content.executiveSummary.map((r) => (matchesTarget(r) ? { ...r, epicKey } : r))
       : [
           ...content.executiveSummary,
-          { feature: epicName, description: "", status: "on-track" as StatusType },
+          { epicKey, feature: epicName, description: "", status: "on-track" as StatusType },
         ];
 
     setContent({
@@ -422,12 +532,10 @@ export default function SteeringPage() {
           const dives = prev.epicDeepDives.map((d) => (d.epicKey === epicKey ? briefed : d));
           // Auto-populate the description of the corresponding executive summary row if empty
           const exec = prev.executiveSummary.map((r) => {
-            const matchesEpic =
-              r.feature.toLowerCase().trim() === epicName.toLowerCase().trim() ||
-              (epicKey && r.feature.includes(epicKey));
-            if (matchesEpic && !r.description) {
+            if (matchesTarget(r) && !r.description) {
               return {
                 ...r,
+                epicKey,
                 description: briefed.intro,
                 status: briefed.challenges.length > 0 ? ("managed-risk" as StatusType) : r.status,
               };
@@ -474,7 +582,12 @@ export default function SteeringPage() {
     const updated = [...content.executiveSummary];
     const [moved] = updated.splice(draggedRowIdx, 1);
     updated.splice(targetIndex, 0, moved);
-    setContent({ ...content, executiveSummary: updated });
+    const reorderedDives = syncDiveOrderWithSummary(updated, content.epicDeepDives);
+    setContent({
+      ...content,
+      executiveSummary: updated,
+      epicDeepDives: reorderedDives,
+    });
     setDraggedRowIdx(null);
     setDragOverRowIdx(null);
   }
@@ -486,9 +599,27 @@ export default function SteeringPage() {
 
   function updateRow(i: number, patch: Partial<SummaryRow>) {
     if (!content) return;
+    const currentRow = content.executiveSummary[i];
+    if (!currentRow) return;
+
+    const diveIdx = findMatchingDiveIndex(currentRow, content.epicDeepDives);
+    const matchedDive = diveIdx !== -1 ? content.epicDeepDives[diveIdx] : undefined;
+
     const rows = [...content.executiveSummary];
-    rows[i] = { ...rows[i], ...patch };
-    setContent({ ...content, executiveSummary: rows });
+    rows[i] = {
+      ...currentRow,
+      ...patch,
+      ...(matchedDive && !currentRow.epicKey ? { epicKey: matchedDive.epicKey } : {}),
+    };
+
+    let nextDives = content.epicDeepDives;
+    if (matchedDive && patch.feature !== undefined) {
+      nextDives = content.epicDeepDives.map((d, idx) =>
+        idx === diveIdx ? { ...d, epicName: patch.feature! } : d
+      );
+    }
+
+    setContent({ ...content, executiveSummary: rows, epicDeepDives: nextDives });
   }
   function addRow() {
     if (!content) return;
@@ -496,7 +627,28 @@ export default function SteeringPage() {
   }
   function removeRow(i: number) {
     if (!content) return;
-    setContent({ ...content, executiveSummary: content.executiveSummary.filter((_, idx) => idx !== i) });
+    const targetRow = content.executiveSummary[i];
+    const nextSummary = content.executiveSummary.filter((_, idx) => idx !== i);
+    const diveIdx = targetRow ? findMatchingDiveIndex(targetRow, content.epicDeepDives) : -1;
+    const removedDiveKey = diveIdx !== -1 ? content.epicDeepDives[diveIdx].epicKey : undefined;
+    const nextDives =
+      diveIdx !== -1
+        ? content.epicDeepDives.filter((_, idx) => idx !== diveIdx)
+        : content.epicDeepDives;
+
+    setContent({
+      ...content,
+      executiveSummary: nextSummary,
+      epicDeepDives: nextDives,
+    });
+
+    if (removedDiveKey) {
+      setOpenDives((o) => {
+        const next = { ...o };
+        delete next[removedDiveKey];
+        return next;
+      });
+    }
   }
 
   function updateDive(i: number, patch: Partial<EpicDeepDive>) {
