@@ -48,30 +48,53 @@ find_free_port() {
   error "Could not find a free port in range 3100-3999."
 }
 
-# ── Stop server ──────────────────────────────────────────────
-# Handles both launchd-managed and legacy bare-process servers.
-stop_server() {
-  # Prefer launchd bootout if the service is registered
+# ── Check whether current directory is inside a macOS TCC-protected folder ─
+is_tcc_protected_dir() {
+  local dir="$1"
+  case "$dir" in
+    "$HOME/Desktop"|"$HOME/Desktop/"*|"$HOME/Documents"|"$HOME/Documents/"*|"$HOME/Downloads"|"$HOME/Downloads/"*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# ── Unload launchd service if registered ─────────────────────
+unload_launchd_service() {
   if launchctl list "$PLIST_LABEL" &>/dev/null 2>&1; then
-    info "Stopping launchd service…"
-    launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" 2>/dev/null || true
-    rm -f "$PLIST_PATH" "$PIDFILE" "$PORTFILE"
-    success "Service stopped and unregistered from launchd"
-    info "The server will NOT auto-restart. Run setup.sh to start again."
-    return
+    info "Stopping previous launchd service…"
+    launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" 2>/dev/null || launchctl unload "$PLIST_PATH" 2>/dev/null || true
+    rm -f "$PLIST_PATH"
+    sleep 1
+    return 0
   fi
-  # Fallback: legacy PID-file kill
+  return 1
+}
+
+# ── Stop server ──────────────────────────────────────────────
+# Handles both launchd-managed and direct background processes.
+stop_server() {
+  local stopped=false
+
+  if unload_launchd_service; then
+    success "Service stopped and unregistered from launchd"
+    stopped=true
+  fi
+
   if [ -f "$PIDFILE" ]; then
-    PID=$(cat "$PIDFILE")
+    PID=$(cat "$PIDFILE" 2>/dev/null || echo "")
     PORT_USED=$(cat "$PORTFILE" 2>/dev/null || echo "unknown")
-    if kill -0 "$PID" 2>/dev/null; then
-      kill "$PID"
-      rm -f "$PIDFILE" "$PORTFILE"
+    if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+      pkill -P "$PID" 2>/dev/null || true
+      kill "$PID" 2>/dev/null || true
       success "Server stopped (was running on port $PORT_USED, PID $PID)"
+      stopped=true
     else
-      warn "Server process $PID is no longer running"
-      rm -f "$PIDFILE" "$PORTFILE"
+      warn "Server process ${PID:-unknown} is no longer running"
     fi
+    rm -f "$PIDFILE" "$PORTFILE"
+  elif [ "$stopped" = true ]; then
+    rm -f "$PIDFILE" "$PORTFILE"
   else
     warn "No running server found (neither launchd service nor .server.pid)"
   fi
@@ -85,6 +108,10 @@ install_service() {
   local install_dir
   install_dir="$(pwd)"
   local wrapper="${install_dir}/launchd-wrapper.sh"
+
+  if is_tcc_protected_dir "$install_dir"; then
+    error "macOS blocks launchd services from running inside Desktop, Documents, or Downloads (Operation not permitted). Move the repo outside those folders (e.g. ~/apps/OfficeAutomation) to use --install-service, or run 'bash setup.sh' directly."
+  fi
 
   if [ ! -f "$wrapper" ]; then
     error "launchd-wrapper.sh not found in ${install_dir}. Cannot install service."
@@ -243,37 +270,92 @@ if [ "$DEV_MODE" = true ]; then
   echo ""
   npm run dev -- --port "$PORT"
 else
+  # Stop any previously registered launchd service or background server
+  unload_launchd_service >/dev/null 2>&1 || true
+  if [ -f "$PIDFILE" ]; then
+    OLD_PID=$(cat "$PIDFILE" 2>/dev/null || echo "")
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+      pkill -P "$OLD_PID" 2>/dev/null || true
+      kill "$OLD_PID" 2>/dev/null || true
+      sleep 1
+    fi
+    rm -f "$PIDFILE"
+  fi
+
   step "Building for production"
   info "Building optimised bundle..."
   npm run build --silent
 
-  step "Registering system service (launchd)"
-  install_service
-
-  # Wait for the wrapper to write the port file and the server to respond
-  echo -ne "${BLUE}ℹ${NC}  Waiting for server"
+  SERVER_READY=false
   PORT=""
-  for i in $(seq 1 60); do
-    # Read port once it's been written by the wrapper
-    if [ -z "$PORT" ] && [ -f "$PORTFILE" ]; then
-      PORT=$(cat "$PORTFILE" 2>/dev/null || echo "")
-    fi
-    if [ -n "$PORT" ] && curl -s "http://localhost:${PORT}" -o /dev/null 2>/dev/null; then
-      break
-    fi
-    echo -n "."
-    sleep 0.5
-  done
-  echo ""
 
-  if [ -z "$PORT" ]; then
-    warn "Server did not respond in time. Check .server.error.log for details."
-    warn "Try: tail -f $(pwd)/.server.error.log"
-    exit 1
+  if [ "$(uname -s)" = "Darwin" ] && ! is_tcc_protected_dir "$(pwd)"; then
+    step "Registering system service (launchd)"
+    install_service
+
+    # Wait for the wrapper to write the port file and the server to respond
+    echo -ne "${BLUE}ℹ${NC}  Waiting for server"
+    for i in $(seq 1 60); do
+      if [ -z "$PORT" ] && [ -f "$PORTFILE" ]; then
+        PORT=$(cat "$PORTFILE" 2>/dev/null || echo "")
+      fi
+      if [ -n "$PORT" ] && curl -s "http://localhost:${PORT}" -o /dev/null 2>/dev/null; then
+        SERVER_READY=true
+        break
+      fi
+      echo -n "."
+      sleep 0.5
+    done
+    echo ""
+
+    if [ "$SERVER_READY" != true ]; then
+      warn "Server did not respond in time. Check .server.error.log for details."
+      warn "Try: tail -f $(pwd)/.server.error.log"
+      exit 1
+    fi
+
+    success "Server running on port $PORT"
+    success "It will auto-restart after sleep/wake and survive laptop lock."
+  else
+    step "Starting background server"
+    if [ "$(uname -s)" = "Darwin" ]; then
+      info "Running inside a macOS protected folder — starting server directly without launchd."
+    fi
+
+    LAST_PORT=$(cat "$PORTFILE" 2>/dev/null || echo "")
+    if [ -n "$LAST_PORT" ] && ! lsof -iTCP:"$LAST_PORT" -sTCP:LISTEN -t &>/dev/null 2>&1; then
+      PORT="$LAST_PORT"
+    else
+      PORT=$(find_free_port)
+    fi
+
+    echo "$PORT" > "$PORTFILE"
+    nohup npm start -- --port "$PORT" > .server.log 2>&1 < /dev/null &
+    SERVER_PID=$!
+    echo "$SERVER_PID" > "$PIDFILE"
+
+    echo -ne "${BLUE}ℹ${NC}  Waiting for server"
+    for i in $(seq 1 60); do
+      if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        break
+      fi
+      if curl -s "http://localhost:${PORT}" -o /dev/null 2>/dev/null; then
+        SERVER_READY=true
+        break
+      fi
+      echo -n "."
+      sleep 0.5
+    done
+    echo ""
+
+    if [ "$SERVER_READY" != true ]; then
+      warn "Server did not respond in time. Check .server.log for details."
+      warn "Try: tail -f $(pwd)/.server.log"
+      exit 1
+    fi
+
+    success "Server running on port $PORT (PID $SERVER_PID)"
   fi
-
-  success "Server running on port $PORT"
-  success "It will auto-restart after sleep/wake and survive laptop lock."
 
   URL="http://localhost:${PORT}"
   # Pad URL line to fill box width
