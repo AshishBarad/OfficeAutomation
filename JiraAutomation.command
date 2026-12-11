@@ -37,9 +37,13 @@ command -v npm  &>/dev/null || die "npm not found. Download Node.js from: https:
 
 cd "$APP_DIR"
 
-# ── Install node_modules if missing ──────────────────────────────
-if [ ! -d "node_modules" ]; then
-  echo -e "${YELLOW}📦  First run — installing dependencies (~30 seconds)…${NC}"
+# ── Check the Node.js version (GitHub Copilot SDK needs 20.19+ or 22.12+) ──
+node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit((major === 20 && minor >= 19) || (major === 22 && minor >= 12) || major > 22 ? 0 : 1)' \
+  || die "Node.js 20.19+ (v20) or 22.12+ required. You have $(node -v). Download from: https://nodejs.org"
+
+# ── Install node_modules if missing or out of date ───────────────
+if [ ! -d "node_modules" ] || [ "package-lock.json" -nt "node_modules/.package-lock.json" ]; then
+  echo -e "${YELLOW}📦  Installing dependencies (~30 seconds)…${NC}"
   npm install --silent || die "npm install failed. Check the error above."
   echo -e "${GREEN}✅  Installed successfully!${NC}"
   echo ""

@@ -6,6 +6,7 @@ function statusMacro(status: StatusType): string {
     'managed-risk':  { color: 'Yellow', title: 'MANAGED RISK' },
     'escalation':    { color: 'Red',    title: 'ESCALATION' },
     'planned':       { color: 'Blue',   title: 'PLANNED' },
+    'live':          { color: 'Green',  title: 'LIVE' },
   };
   const { color, title } = map[status] || { color: 'Grey', title: status.toUpperCase() };
   return `<ac:structured-macro ac:name="status"><ac:parameter ac:name="colour">${color}</ac:parameter><ac:parameter ac:name="title">${title}</ac:parameter></ac:structured-macro>`;
@@ -21,10 +22,6 @@ function esc(s: string | null | undefined): string {
 }
 
 export function buildSteeringPageHTML(content: SteeringContent): string {
-  // Legend
-  const legend = `<p><strong>Legend:</strong><br/>
-🟢 On Track<br/>🟡 Attention / Managed Risk<br/>🔴 Escalation Required<br/>🔵 Planned</p>`;
-
   // 1. Executive Summary
   const summaryRows = content.executiveSummary
     .map(
@@ -44,8 +41,8 @@ export function buildSteeringPageHTML(content: SteeringContent): string {
   </tbody>
 </table>`;
 
-  // 2. Epic Deep Dives
-  const deepDives = content.epicDeepDives
+  // 2. Deep Dive into Epics, with one numbered subsection per epic (2.1, 2.2, ...)
+  const deepDiveEpics = content.epicDeepDives
     .map((dive, i) => {
       const progressRows = dive.sprintProgress
         .map(
@@ -55,9 +52,9 @@ export function buildSteeringPageHTML(content: SteeringContent): string {
         .join('');
       const challengeBullets = dive.challenges.map((c) => `<li>${esc(c)}</li>`).join('');
       return `
-<h2>${i + 2}. ${esc(dive.epicName)} — Deep Dive</h2>
+<h3>2.${i + 1} ${esc(dive.epicName)}</h3>
 <p>${esc(dive.intro)}</p>
-<h3>Progress by Sprint</h3>
+<h4>Progress by Sprint</h4>
 <table data-layout="default">
   <tbody>
     <tr><th><strong>Sprint</strong></th><th><strong>Key Activities</strong></th></tr>
@@ -72,7 +69,10 @@ ${
     })
     .join('');
 
-  let sectionNum = content.epicDeepDives.length + 2;
+  const deepDives = content.epicDeepDives.length > 0 ? `
+<h2>2. Deep Dive into Epics</h2>${deepDiveEpics}` : '';
+
+  let sectionNum = content.epicDeepDives.length > 0 ? 3 : 2;
 
   // 3. Other Major Workstreams
   let otherWorkstreams = '';
@@ -100,5 +100,5 @@ ${workstreamSections}`;
 <ul>${collabBullets}</ul>`;
   }
 
-  return `${legend}${execSummary}${deepDives}${otherWorkstreams}${collaboration}`;
+  return `${execSummary}${deepDives}${otherWorkstreams}${collaboration}`;
 }

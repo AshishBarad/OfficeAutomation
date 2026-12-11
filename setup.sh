@@ -219,12 +219,11 @@ echo ""
 step "Checking prerequisites"
 
 if ! command -v node &>/dev/null; then
-  error "Node.js is not installed. Download it from https://nodejs.org (v18 or later)"
+  error "Node.js is not installed. Download it from https://nodejs.org (v20.19+ or v22.12+)"
 fi
 
-NODE_VER=$(node -v | sed 's/v//' | cut -d. -f1)
-if [ "$NODE_VER" -lt 18 ]; then
-  error "Node.js v18+ required. You have $(node -v). Download from https://nodejs.org"
+if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit((major === 20 && minor >= 19) || (major === 22 && minor >= 12) || major > 22 ? 0 : 1)'; then
+  error "Node.js v20.19+ (v20) or v22.12+ required. You have $(node -v). Download from https://nodejs.org"
 fi
 success "Node.js $(node -v) found"
 

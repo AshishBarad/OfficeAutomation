@@ -9,6 +9,22 @@ import axios from "axios";
  *  3. Generic Error      → use .message
  *  4. Anything else      → String()
  */
+/** Finds a readable message in an error response body, including nested `{ error: { message } }` shapes. */
+function extractServerMessage(details: unknown): string {
+  if (typeof details === "string") return details.slice(0, 200);
+  if (typeof details !== "object" || details === null) return "";
+  const body = details as { message?: unknown; errorMessages?: unknown; error?: unknown };
+  const candidates = [body.message, Array.isArray(body.errorMessages) ? body.errorMessages[0] : undefined, body.error];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate) return candidate.slice(0, 300);
+    if (typeof candidate === "object" && candidate !== null) {
+      const nested = extractServerMessage(candidate);
+      if (nested) return nested;
+    }
+  }
+  return "";
+}
+
 export function humanizeError(err: unknown, context?: string): string {
   const ctx = context ? `[${context}] ` : "";
 
@@ -16,13 +32,8 @@ export function humanizeError(err: unknown, context?: string): string {
     const status  = err.response?.status;
     const details = err.response?.data;
 
-    // Extract a useful sub-message from the Jira/Confluence JSON response body
-    const serverMsg: string =
-      (typeof details === "object" && details !== null)
-        ? (details.message ?? details.errorMessages?.[0] ?? details.error ?? "")
-        : typeof details === "string"
-        ? details.slice(0, 200)
-        : "";
+    // Extract a useful sub-message from the Jira/Confluence/AI provider JSON response body
+    const serverMsg = extractServerMessage(details);
 
     const suffix = serverMsg ? ` — ${serverMsg}` : "";
 

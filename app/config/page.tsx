@@ -1,9 +1,10 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Save, Eye, EyeOff, CheckCircle, AlertCircle,
   Loader2, Info, Wifi, WifiOff, Brain,
 } from "lucide-react";
+import { DEFAULT_COPILOT_MODEL, type CopilotModelOption } from "@/lib/copilot-models";
 
 type ServerAuthMode = "pat" | "basic";
 
@@ -24,6 +25,12 @@ type OpenAiConfig = { apiKey: string; model: string };
 
 type ConnStatus = "idle" | "testing" | "ok" | "error";
 type ConnResult = { status: ConnStatus; message: string };
+type CopilotAccount = { login: string; host: string };
+type SignInMethod = "browser" | "device" | "enterprise";
+type SignInFlow = { flowId: string } & (
+  | { kind: "device-code"; userCode: string; verificationUri: string }
+  | { kind: "open-url"; url: string }
+);
 
 const EMPTY_JIRA: JiraConfig = {
   baseUrl: "", email: "", apiToken: "", username: "", password: "",
@@ -48,6 +55,11 @@ const POLL_OPTIONS = [
   { value: 180, label: "3 hours" },
   { value: 360, label: "6 hours" },
 ];
+
+function accountHostSuffix(host: string): string {
+  const name = host.replace(/^https?:\/\//, "");
+  return name === "github.com" ? "" : ` (${name})`;
+}
 
 // ── Validation helpers ────────────────────────────────────────────────────────
 function validateJira(jira: JiraConfig): Record<string, string> {
@@ -92,6 +104,8 @@ export default function ConfigPage() {
   const [alerts, setAlerts] = useState<AlertsConfig>({ pollIntervalMinutes: 15 });
   const [azureAi, setAzureAi] = useState<AzureAiConfig>(EMPTY_AZURE);
   const [openAi, setOpenAi] = useState<OpenAiConfig>(EMPTY_OPENAI);
+  const [steeringAiProvider, setSteeringAiProvider] = useState<"auto" | "copilot">("auto");
+  const [copilotModel, setCopilotModel] = useState(DEFAULT_COPILOT_MODEL);
 
   const [show, setShow] = useState({ jiraPat: false, jiraPwd: false, confPat: false, confPwd: false, webhook: false, azureKey: false, openAiKey: false });
   const [saving, setSaving] = useState(false);
@@ -103,6 +117,17 @@ export default function ConfigPage() {
   const [confConn, setConfConn] = useState<ConnResult>({ status: "idle", message: "" });
   const [azureConn, setAzureConn] = useState<ConnResult>({ status: "idle", message: "" });
   const [openAiConn, setOpenAiConn] = useState<ConnResult>({ status: "idle", message: "" });
+  const [copilotConn, setCopilotConn] = useState<ConnResult>({ status: "idle", message: "" });
+  const [copilotAccount, setCopilotAccount] = useState<CopilotAccount | null>(null);
+  const [copilotAuthStatus, setCopilotAuthStatus] = useState<ConnResult>({ status: "testing", message: "Checking sign-in…" });
+  const [copilotFlow, setCopilotFlow] = useState<SignInFlow | null>(null);
+  const [signInMethod, setSignInMethod] = useState<SignInMethod>("browser");
+  const [enterpriseHost, setEnterpriseHost] = useState("");
+  const [copilotAuthBusy, setCopilotAuthBusy] = useState(false);
+  const [copilotModels, setCopilotModels] = useState<CopilotModelOption[]>([]);
+  const [copilotModelsStatus, setCopilotModelsStatus] = useState<ConnResult>({ status: "idle", message: "" });
+  const [modelsRefresh, setModelsRefresh] = useState(0);
+  const flowIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     fetch("/api/config")
@@ -115,9 +140,58 @@ export default function ConfigPage() {
           setAlerts(d.config.alerts);
           setAzureAi({ ...EMPTY_AZURE, ...d.config.azureAi });
           setOpenAi({ ...EMPTY_OPENAI, ...d.config.openAi });
+          setSteeringAiProvider(d.config.steering?.aiProvider === "copilot" ? "copilot" : "auto");
+          setCopilotModel(d.config.steering?.copilotModel || DEFAULT_COPILOT_MODEL);
         }
         setLoading(false);
       });
+  }, []);
+
+  useEffect(() => {
+    if (!copilotAccount) return;
+    const controller = new AbortController();
+    async function loadModels() {
+      setCopilotModelsStatus({ status: "testing", message: "Loading available models…" });
+      try {
+        const response = await fetch("/api/config/copilot-models", { signal: controller.signal });
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.error || "Could not load Copilot models.");
+        if (controller.signal.aborted) return;
+        setCopilotModels(data.models);
+        setCopilotModelsStatus({ status: "ok", message: "" });
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setCopilotModels([]);
+        setCopilotModelsStatus({ status: "error", message: String(error) });
+      }
+    }
+    void loadModels();
+    return () => controller.abort();
+  }, [copilotAccount, modelsRefresh]);
+
+  useEffect(() => {
+    fetch("/api/config/copilot-auth")
+      .then((r) => r.json())
+      .then((data) => {
+        if (!data.success) throw new Error(data.error || "Could not check Copilot sign-in.");
+        setCopilotAccount(data.account);
+        setCopilotAuthStatus({ status: "idle", message: data.account ? "" : "Not signed in to Copilot." });
+      })
+      .catch((error) => setCopilotAuthStatus({ status: "error", message: String(error) }));
+  }, []);
+
+  useEffect(() => () => {
+    const flowId = flowIdRef.current;
+    if (flowId) {
+      void fetch("/api/config/copilot-auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "cancel", flowId }),
+        keepalive: true,
+      }).then((response) => {
+        if (!response.ok) console.error("Could not cancel Copilot sign-in:", response.status);
+      }).catch((error) => console.error("Could not cancel Copilot sign-in:", error));
+    }
   }, []);
 
   // Reset connection status when relevant fields change
@@ -141,7 +215,7 @@ export default function ConfigPage() {
       const res = await fetch("/api/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jira, confluence, teams, alerts, azureAi, openAi, steering: { parentPageId: confluence.steeringParentPageId } }),
+        body: JSON.stringify({ jira, confluence, teams, alerts, azureAi, openAi, steering: { parentPageId: confluence.steeringParentPageId, aiProvider: steeringAiProvider, copilotModel } }),
       });
       const data = await res.json();
       if (data.success) {
@@ -163,7 +237,7 @@ export default function ConfigPage() {
     await fetch("/api/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jira, confluence, teams, alerts, azureAi, openAi, steering: { parentPageId: confluence.steeringParentPageId } }),
+      body: JSON.stringify({ jira, confluence, teams, alerts, azureAi, openAi, steering: { parentPageId: confluence.steeringParentPageId, aiProvider: steeringAiProvider, copilotModel } }),
     });
   }
 
@@ -216,6 +290,99 @@ export default function ConfigPage() {
     });
   }
 
+  async function testCopilot() {
+    setCopilotConn({ status: "testing", message: "" });
+    try {
+      const res = await fetch("/api/config/test-copilot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: copilotModel }),
+      });
+      const data = await res.json();
+      setCopilotConn({
+        status: data.success ? "ok" : "error",
+        message: data.success ? "Connected to Copilot" : data.error || "Copilot connection failed",
+      });
+    } catch (error) {
+      setCopilotConn({ status: "error", message: String(error) });
+    }
+  }
+
+  async function copilotAuthRequest(body: object) {
+    const res = await fetch("/api/config/copilot-auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || "Copilot sign-in failed.");
+    return data;
+  }
+
+  async function signInCopilot() {
+    setCopilotAuthBusy(true);
+    setCopilotAuthStatus({ status: "testing", message: "Starting GitHub sign-in…" });
+    let flowId: string | null = null;
+    try {
+      const flow: SignInFlow = await copilotAuthRequest({
+        action: "start",
+        provider: signInMethod === "enterprise" ? "enterprise" : "github",
+        method: signInMethod === "device" ? "device-code" : "web",
+        ...(signInMethod === "enterprise" ? { host: enterpriseHost } : {}),
+      });
+      flowId = flow.flowId;
+      flowIdRef.current = flowId;
+      setCopilotFlow(flow);
+      if (flow.kind === "open-url") window.open(flow.url, "_blank", "noopener,noreferrer");
+      setCopilotAuthStatus({ status: "testing", message: "Waiting for GitHub authorization…" });
+      const result = await copilotAuthRequest({ action: "wait", flowId });
+      if (flowIdRef.current !== flowId) return;
+      setCopilotAccount(result.account);
+      setCopilotAuthStatus({ status: "ok", message: `Signed in as ${result.account.login}.` });
+      setCopilotConn({ status: "idle", message: "" });
+    } catch (error) {
+      if (flowId === null || flowIdRef.current === flowId) {
+        setCopilotAuthStatus({ status: "error", message: String(error) });
+      }
+    } finally {
+      if (flowId === null || flowIdRef.current === flowId) {
+        flowIdRef.current = null;
+        setCopilotFlow(null);
+        setCopilotAuthBusy(false);
+      }
+    }
+  }
+
+  async function cancelCopilotSignIn() {
+    const flowId = flowIdRef.current;
+    if (!flowId) return;
+    flowIdRef.current = null;
+    try {
+      await copilotAuthRequest({ action: "cancel", flowId });
+      setCopilotAuthStatus({ status: "idle", message: "Sign-in cancelled." });
+    } catch (error) {
+      setCopilotAuthStatus({ status: "error", message: String(error) });
+    } finally {
+      setCopilotFlow(null);
+      setCopilotAuthBusy(false);
+    }
+  }
+
+  async function disconnectCopilot() {
+    setCopilotAuthBusy(true);
+    try {
+      await copilotAuthRequest({ action: "disconnect" });
+      setCopilotAccount(null);
+      setCopilotModels([]);
+      setCopilotConn({ status: "idle", message: "" });
+      setCopilotAuthStatus({ status: "idle", message: "Disconnected from this app." });
+    } catch (error) {
+      setCopilotAuthStatus({ status: "error", message: String(error) });
+    } finally {
+      setCopilotAuthBusy(false);
+    }
+  }
+
   if (loading) {
     return (
       <div className="flex items-center justify-center h-screen">
@@ -233,8 +400,7 @@ export default function ConfigPage() {
     <div className="p-8 max-w-3xl mx-auto">
       <h1 className="text-2xl font-bold text-gray-900 mb-1">Configuration</h1>
       <p className="text-gray-500 mb-8 text-sm">
-        All credentials are stored locally in{" "}
-        <code className="bg-gray-100 px-1 rounded">config.json</code> — never sent to any external service.
+        Credentials are stored on this machine and used to authenticate with the services you configure.
       </p>
 
       {toast && (
@@ -425,6 +591,136 @@ export default function ConfigPage() {
         </div>
       </section>
 
+      <section className="bg-white border border-gray-200 rounded-xl p-6 mb-6">
+        <div className="flex items-center gap-2 mb-2">
+          <Brain size={18} className="text-blue-500" />
+          <h2 className="text-lg font-semibold text-gray-900">Steering Agenda AI provider</h2>
+        </div>
+        <label htmlFor="steering-ai-provider" className="block text-sm font-medium text-gray-700 mb-2">
+          Provider
+        </label>
+        <select id="steering-ai-provider" value={steeringAiProvider}
+          onChange={(event) => setSteeringAiProvider(event.target.value === "copilot" ? "copilot" : "auto")}
+          className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm">
+          <option value="auto">Automatic (OpenAI, then Azure OpenAI)</option>
+          <option value="copilot">GitHub Copilot</option>
+        </select>
+        <p className="text-xs text-gray-500 mt-3">
+          Copilot uses the signed-in GitHub account on the server, not an OpenAI API key.
+          Agenda generation sends sprint names, dates and goals, plus issue keys, summaries, statuses, types and short excerpts of ticket descriptions to Copilot.
+          Check your organization&apos;s data policy before using it. Save the configuration to apply your choice.
+        </p>
+        <div className="mt-4 rounded-lg border border-gray-200 p-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="text-sm text-gray-700">
+              {copilotAccount ? `GitHub account: ${copilotAccount.login}${accountHostSuffix(copilotAccount.host)}` : "GitHub account"}
+              {copilotAuthStatus.message && (
+                <p role="status" className={`mt-1 text-xs ${copilotAuthStatus.status === "error" ? "text-red-700" : "text-gray-500"}`}>
+                  {copilotAuthStatus.message}
+                </p>
+              )}
+            </div>
+            {copilotAccount ? (
+              <button onClick={disconnectCopilot} disabled={copilotAuthBusy}
+                className="text-sm px-4 py-2 rounded-lg border border-gray-300 hover:bg-gray-50 disabled:opacity-50">
+                Disconnect
+              </button>
+            ) : (
+              <button onClick={signInCopilot}
+                disabled={copilotAuthBusy || copilotAuthStatus.status === "testing" || (signInMethod === "enterprise" && !enterpriseHost.trim())}
+                className="text-sm px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50">
+                Sign in with GitHub
+              </button>
+            )}
+          </div>
+          {!copilotAccount && !copilotFlow && (
+            <div className="mt-4">
+              <label htmlFor="copilot-signin-method" className="block text-sm font-medium text-gray-700 mb-2">
+                Sign-in method
+              </label>
+              <select id="copilot-signin-method" value={signInMethod} disabled={copilotAuthBusy}
+                onChange={(event) => setSignInMethod(event.target.value as SignInMethod)}
+                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm">
+                <option value="browser">GitHub.com in browser (works with Microsoft SSO)</option>
+                <option value="device">GitHub.com with a device code</option>
+                <option value="enterprise">GitHub Enterprise Cloud (*.ghe.com)</option>
+              </select>
+              {signInMethod === "enterprise" && (
+                <input aria-label="GitHub Enterprise Cloud host" value={enterpriseHost} disabled={copilotAuthBusy}
+                  onChange={(event) => setEnterpriseHost(event.target.value)}
+                  placeholder="company.ghe.com"
+                  className="mt-2 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+              )}
+              <p className="mt-1 text-xs text-gray-500">
+                Browser sign-in opens GitHub in this browser, so your existing Microsoft SSO session is used.
+              </p>
+            </div>
+          )}
+          {copilotFlow && (
+            <div className="mt-4 text-sm text-gray-700">
+              {copilotFlow.kind === "device-code" ? (
+                <>
+                  <p>Open <a href={copilotFlow.verificationUri} target="_blank" rel="noopener noreferrer" className="text-blue-600 underline">GitHub device sign-in</a> and enter:</p>
+                  <p className="my-2 font-mono font-bold text-lg select-all">{copilotFlow.userCode}</p>
+                </>
+              ) : (
+                <p className="mb-2">
+                  Finish signing in on GitHub (a tab should have opened). If it did not,{" "}
+                  <a href={copilotFlow.url} target="_blank" rel="noopener noreferrer" className="text-blue-600 underline">open GitHub sign-in</a>.
+                  Choose your organization&apos;s single sign-on if prompted.
+                </p>
+              )}
+              <button onClick={cancelCopilotSignIn} className="text-sm text-gray-600 underline">Cancel sign-in</button>
+            </div>
+          )}
+          {copilotAccount && (
+            <div className="mt-4">
+              <label htmlFor="copilot-model" className="block text-sm font-medium text-gray-700 mb-2">
+                Copilot model
+              </label>
+              <select id="copilot-model" value={copilotModel}
+                disabled={copilotModelsStatus.status !== "ok"}
+                onChange={(event) => {
+                  setCopilotModel(event.target.value);
+                  setCopilotConn({ status: "idle", message: "" });
+                }}
+                className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm disabled:opacity-50">
+                {!copilotModels.some((model) => model.id === copilotModel) && (
+                  <option value={copilotModel}>{copilotModel} (unavailable)</option>
+                )}
+                {copilotModels.map((model) => (
+                  <option key={model.id} value={model.id} disabled={!model.available}>
+                    {model.name}{model.available ? "" : " (unavailable)"}
+                  </option>
+                ))}
+              </select>
+              {copilotModelsStatus.message && <p role="status" className="mt-1 text-xs text-red-700">{copilotModelsStatus.message}</p>}
+              {copilotModelsStatus.status === "ok" && !copilotModels.some((model) => model.id === copilotModel && model.available) && (
+                <p role="alert" className="mt-1 text-xs text-red-700">The selected model is unavailable for this account. Choose another model.</p>
+              )}
+              {copilotModels.find((model) => model.id === copilotModel)?.notices?.map((notice, index) => (
+                <p key={index} className="mt-1 text-xs text-amber-700">{notice}</p>
+              ))}
+              {copilotModelsStatus.status === "error" && (
+                <button onClick={() => setModelsRefresh((value) => value + 1)} className="mt-1 text-xs text-blue-600 underline">Retry loading models</button>
+              )}
+            </div>
+          )}
+          <p className="mt-3 text-xs text-gray-500">
+            Disconnect stops this app using Copilot credentials; it does not remove shared credentials from your system keychain.
+          </p>
+        </div>
+        <div className="mt-4 pt-4 border-t border-gray-100 flex items-center justify-between">
+          <ConnBadge result={copilotConn} />
+          <button onClick={testCopilot} disabled={copilotConn.status === "testing" || !copilotAccount ||
+            copilotModelsStatus.status !== "ok" || !copilotModels.some((model) => model.id === copilotModel && model.available)}
+            className="flex items-center gap-2 text-sm px-4 py-2 rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50 transition">
+            {copilotConn.status === "testing" ? <Loader2 size={14} className="animate-spin" /> : <Wifi size={14} />}
+            Test Copilot
+          </button>
+        </div>
+      </section>
+
       {/* ── AZURE AI ─────────────────────────────────── */}
       <section className="bg-white border border-gray-200 rounded-xl p-6 mb-6">
         <div className="flex items-center gap-2 mb-1">
@@ -433,7 +729,7 @@ export default function ConfigPage() {
           <span className="text-xs bg-purple-50 text-purple-600 px-2 py-0.5 rounded-full">Steering Agenda</span>
         </div>
         <p className="text-xs text-gray-500 mb-5">
-          Required for the AI-powered Steering Meeting Agenda feature. Leave blank if not using it.
+          Optional when using Copilot or OpenAI for the Steering Meeting Agenda.
         </p>
 
         <div className="grid grid-cols-1 gap-4">
@@ -494,8 +790,7 @@ export default function ConfigPage() {
           <span className="text-xs bg-green-50 text-green-600 px-2 py-0.5 rounded-full">Steering Agenda</span>
         </div>
         <p className="text-xs text-gray-500 mb-5">
-          Alternative to Azure OpenAI. Configure either — whichever has an API key will be used.
-          If both are set, OpenAI takes priority.
+          In automatic mode, OpenAI takes priority over Azure OpenAI. Copilot is selected separately above.
         </p>
 
         <div className="grid grid-cols-1 gap-4">

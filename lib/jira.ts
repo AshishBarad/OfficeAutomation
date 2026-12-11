@@ -50,6 +50,7 @@ export interface JiraEpic {
   key: string;
   summary: string;
   status: string;
+  description?: string | null;
   stories: JiraStory[];      // stories, each carrying their sub-tasks
   orphanIssues: JiraIssue[]; // sprint issues with no story parent
 }
@@ -330,15 +331,16 @@ async function fetchIssuesByKeys(
 export async function getEpic(
   config: AppConfig,
   epicKey: string
-): Promise<{ key: string; summary: string; status: string }> {
+): Promise<{ key: string; summary: string; status: string; description?: string | null }> {
   const client = jiraClient(config);
   const { data } = await client.get(`/rest/api/2/issue/${epicKey}`, {
-    params: { fields: "summary,status" },
+    params: { fields: "summary,status,description" },
   });
   return {
     key: data.key,
     summary: data.fields.summary,
     status: data.fields.status.name,
+    description: data.fields.description ?? null,
   };
 }
 
@@ -544,7 +546,7 @@ export async function getSprintReviewData(
   const epicKeyList = Array.from(epicStoryMap.keys());
   const epicDetails = await Promise.all(
     epicKeyList.map((key) =>
-      getEpic(config, key).catch(() => ({ key, summary: key, status: "Unknown" }))
+      getEpic(config, key).catch(() => ({ key, summary: key, status: "Unknown", description: null }))
     )
   );
 
@@ -558,6 +560,7 @@ export async function getSprintReviewData(
       key: epic.key,
       summary: epic.summary,
       status: epic.status,
+      description: epic.description,
       stories,
       orphanIssues: [],
     };

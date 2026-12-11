@@ -63,6 +63,8 @@ export interface AppConfig {
   };
   steering: {
     parentPageId: string;   // Confluence parent page ID for steering pages
+    aiProvider: "auto" | "copilot";
+    copilotModel: string;
   };
 }
 
@@ -96,7 +98,7 @@ const DEFAULT_CONFIG: AppConfig = {
   },
   azureAi: { endpoint: "", apiKey: "", deploymentName: "gpt-4o", apiVersion: "2025-01-01-preview" },
   openAi: { apiKey: "", model: "gpt-4o" },
-  steering: { parentPageId: "" },
+  steering: { parentPageId: "", aiProvider: "auto", copilotModel: "fusion" },
 };
 
 /** Deep-merge: fills in any missing keys from DEFAULT_CONFIG without overwriting user values */

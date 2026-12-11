@@ -30,7 +30,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           success: false,
-          error: 'No AI provider is configured. Go to the Config page and fill in either an OpenAI API key (ChatGPT) or Azure OpenAI credentials.',
+          error: 'No AI provider is configured. Go to Config and select Copilot or configure OpenAI or Azure OpenAI.',
         },
         { status: 400 }
       );

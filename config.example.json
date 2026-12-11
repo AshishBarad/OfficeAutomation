@@ -30,5 +30,10 @@
   "openAi": {
     "apiKey": "",
     "model": "gpt-4o"
+  },
+  "steering": {
+    "parentPageId": "",
+    "aiProvider": "auto",
+    "copilotModel": "fusion"
   }
 }

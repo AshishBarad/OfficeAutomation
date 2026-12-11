@@ -2,32 +2,27 @@ import { AppConfig } from './config';
 import type { SteeringContent, SprintBundle, EpicDeepDive } from './ai-types';
 import { analyzeSprintDataForSteeringAzure, analyzeEpicForSteeringAzure } from './azure-ai';
 import { analyzeSprintDataForSteeringOpenAI, analyzeEpicForSteeringOpenAI } from './openai-ai';
+import { analyzeSprintDataForSteeringCopilot, analyzeEpicForSteeringCopilot } from './copilot-ai';
 
 export type { SteeringContent, SprintBundle, EpicDeepDive };
 
 /**
  * Auto-selects the AI provider based on what's configured:
- *   1. OpenAI (direct) — if openAi.apiKey is set
- *   2. Azure OpenAI   — if azureAi.endpoint + apiKey + deploymentName are set
- *   3. Error          — if neither is configured
+ * Copilot is opt-in. Otherwise OpenAI takes priority over Azure, as before.
  */
 export async function analyzeSprintDataForSteering(
   config: AppConfig,
   bundles: SprintBundle[],
   selectedEpicKeys?: string[]
 ): Promise<SteeringContent> {
-  const openAiReady = !!config.openAi?.apiKey;
-  const azureReady =
-    !!config.azureAi?.endpoint &&
-    !!config.azureAi?.apiKey &&
-    !!config.azureAi?.deploymentName;
-
-  if (openAiReady) return analyzeSprintDataForSteeringOpenAI(config, bundles, selectedEpicKeys);
-  if (azureReady) return analyzeSprintDataForSteeringAzure(config, bundles, selectedEpicKeys);
+  const provider = getActiveAiProvider(config);
+  if (provider === 'copilot') return analyzeSprintDataForSteeringCopilot(bundles, selectedEpicKeys, config.steering.copilotModel);
+  if (provider === 'openai') return analyzeSprintDataForSteeringOpenAI(config, bundles, selectedEpicKeys);
+  if (provider === 'azure') return analyzeSprintDataForSteeringAzure(config, bundles, selectedEpicKeys);
 
   throw new Error(
     'No AI provider is configured. ' +
-      'Go to the Config page and fill in either an OpenAI API key (ChatGPT) or Azure OpenAI credentials.'
+      'Go to Config and select Copilot or configure OpenAI or Azure OpenAI.'
   );
 }
 
@@ -41,18 +36,14 @@ export async function analyzeEpicForSteering(
   epicName: string,
   bundles: SprintBundle[]
 ): Promise<EpicDeepDive> {
-  const openAiReady = !!config.openAi?.apiKey;
-  const azureReady =
-    !!config.azureAi?.endpoint &&
-    !!config.azureAi?.apiKey &&
-    !!config.azureAi?.deploymentName;
-
-  if (openAiReady) return analyzeEpicForSteeringOpenAI(config, epicKey, epicName, bundles);
-  if (azureReady) return analyzeEpicForSteeringAzure(config, epicKey, epicName, bundles);
+  const provider = getActiveAiProvider(config);
+  if (provider === 'copilot') return analyzeEpicForSteeringCopilot(epicKey, epicName, bundles, config.steering.copilotModel);
+  if (provider === 'openai') return analyzeEpicForSteeringOpenAI(config, epicKey, epicName, bundles);
+  if (provider === 'azure') return analyzeEpicForSteeringAzure(config, epicKey, epicName, bundles);
 
   throw new Error(
     'No AI provider is configured. ' +
-      'Go to the Config page and fill in either an OpenAI API key (ChatGPT) or Azure OpenAI credentials.'
+      'Go to Config and select Copilot or configure OpenAI or Azure OpenAI.'
   );
 }
 
@@ -62,7 +53,8 @@ export async function analyzeEpicForSteering(
  */
 export function getActiveAiProvider(
   config: AppConfig
-): 'openai' | 'azure' | null {
+): 'copilot' | 'openai' | 'azure' | null {
+  if (config.steering?.aiProvider === 'copilot') return 'copilot';
   if (config.openAi?.apiKey) return 'openai';
   if (
     config.azureAi?.endpoint &&

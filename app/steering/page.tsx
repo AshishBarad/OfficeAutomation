@@ -12,6 +12,7 @@ const STATUS_OPTIONS: { value: StatusType; label: string; color: string }[] = [
   { value: "managed-risk", label: "🟡 Managed Risk",        color: "text-yellow-700 bg-yellow-50 border-yellow-200" },
   { value: "escalation",   label: "🔴 Escalation Required", color: "text-red-700 bg-red-50 border-red-200" },
   { value: "planned",      label: "🔵 Planned",             color: "text-blue-700 bg-blue-50 border-blue-200" },
+  { value: "live",         label: "🟢 Live",                color: "text-green-700 bg-green-50 border-green-200" },
 ];
 
 function StatusSelect({ value, onChange }: { value: StatusType; onChange: (v: StatusType) => void }) {
@@ -159,6 +160,22 @@ function syncDiveOrderWithSummary(summary: SummaryRow[], dives: EpicDeepDive[]):
   return [...ordered, ...remaining];
 }
 
+/** Order deep dives, and the summary rows linked to them, by the order the user chose for the epics. */
+function orderContentByEpicKeys(content: SteeringContent, keys: string[]): SteeringContent {
+  const rank = new Map(keys.map((key, index) => [key, index]));
+  const rankOf = (key?: string) => (key !== undefined && rank.has(key) ? rank.get(key)! : Number.MAX_SAFE_INTEGER);
+
+  const epicDeepDives = [...content.epicDeepDives].sort((a, b) => rankOf(a.epicKey) - rankOf(b.epicKey));
+  const linked = linkExecutiveSummaryToDives(content.executiveSummary ?? [], epicDeepDives);
+  // Only reorder rows that are linked to an epic; other rows keep their place.
+  const sortedLinked = linked
+    .filter((row) => row.epicKey)
+    .sort((a, b) => rankOf(a.epicKey) - rankOf(b.epicKey));
+  let next = 0;
+  const executiveSummary = linked.map((row) => (row.epicKey ? sortedLinked[next++] : row));
+  return { ...content, epicDeepDives, executiveSummary };
+}
+
 /** Extract numeric sprint IDs from comma/space separated text or Jira sprint URLs. */
 function parseSprintIds(input: string): string[] {
   const ids = new Set<string>();
@@ -200,6 +217,8 @@ export default function SteeringPage() {
   const [showEpicPicker, setShowEpicPicker] = useState(false);
   const [draggedEpicIdx, setDraggedEpicIdx] = useState<number | null>(null);
   const [dragOverEpicIdx, setDragOverEpicIdx] = useState<number | null>(null);
+  const [draggedPickIdx, setDraggedPickIdx] = useState<number | null>(null);
+  const [dragOverPickIdx, setDragOverPickIdx] = useState<number | null>(null);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved">("idle");
   const [initialLoaded, setInitialLoaded] = useState(false);
   const epicPickerRef = useRef<HTMLDivElement>(null);
@@ -370,6 +389,62 @@ export default function SteeringPage() {
     setSelectedEpicKeys([]);
   }
 
+  function resetPickDrag() {
+    setDraggedPickIdx(null);
+    setDragOverPickIdx(null);
+  }
+
+  function handlePickDragStart(e: React.DragEvent, index: number) {
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", `${index}`);
+
+    // Compact drag image so the cursor isn't dragging the full-width card
+    const epic = discoveredEpics[index];
+    if (epic) {
+      const ghost = document.createElement("div");
+      ghost.style.cssText =
+        "position:fixed;top:-1000px;left:-1000px;padding:8px 14px;border-radius:8px;background:#ffffff;" +
+        "border:2px solid #7c3aed;box-shadow:0 10px 25px -5px rgba(0,0,0,0.25);font-weight:600;font-size:12px;" +
+        "color:#1f2937;display:flex;align-items:center;gap:8px;z-index:99999;";
+      const grip = document.createElement("span");
+      grip.style.cssText = "color:#6b7280;font-size:14px;";
+      grip.textContent = "⋮⋮";
+      const name = document.createElement("span");
+      name.textContent = `${index + 1}. ${epic.name}`;
+      const key = document.createElement("span");
+      key.style.cssText =
+        "font-family:monospace;font-size:10px;background:#f3e8ff;color:#7e22ce;padding:2px 6px;border-radius:4px;font-weight:normal;";
+      key.textContent = epic.key;
+      ghost.append(grip, name, key);
+      document.body.appendChild(ghost);
+      e.dataTransfer.setDragImage(ghost, 20, 18);
+      setTimeout(() => ghost.remove(), 0);
+    }
+
+    setDraggedPickIdx(index);
+  }
+
+  function handlePickDragOver(e: React.DragEvent, index: number) {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    if (dragOverPickIdx !== index) {
+      setDragOverPickIdx(index);
+    }
+  }
+
+  function handlePickDrop(e: React.DragEvent, targetIndex: number) {
+    e.preventDefault();
+    if (draggedPickIdx === null || draggedPickIdx === targetIndex) {
+      resetPickDrag();
+      return;
+    }
+    const updated = [...discoveredEpics];
+    const [moved] = updated.splice(draggedPickIdx, 1);
+    updated.splice(targetIndex, 0, moved);
+    setDiscoveredEpics(updated);
+    resetPickDrag();
+  }
+
   /** Step 2: Run AI analysis only for the selected epics */
   async function handleLetsGo() {
     if (!selectedEpicKeys.length) {
@@ -381,13 +456,17 @@ export default function SteeringPage() {
     setContent(null);
     setResult(null);
 
+    // Selected epics in the order shown in the list, which is the order in the agenda
+    const selectedSet = new Set(selectedEpicKeys);
+    const orderedEpicKeys = discoveredEpics.map((e) => e.key).filter((key) => selectedSet.has(key));
+
     try {
       const res = await fetch("/api/steering/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sprintIds,
-          selectedEpicKeys,
+          selectedEpicKeys: orderedEpicKeys,
         }),
       });
       const data = await res.json();
@@ -398,14 +477,17 @@ export default function SteeringPage() {
         const normalisedDives = (data.content.epicDeepDives as EpicDeepDive[]).map((d) =>
           normalizeSprintRows(d, sNames)
         );
-        const normalised: SteeringContent = {
-          ...data.content,
-          epicDeepDives: normalisedDives,
-          executiveSummary: linkExecutiveSummaryToDives(
-            (data.content.executiveSummary as SummaryRow[]) ?? [],
-            normalisedDives
-          ),
-        };
+        const normalised = orderContentByEpicKeys(
+          {
+            ...data.content,
+            epicDeepDives: normalisedDives,
+            executiveSummary: linkExecutiveSummaryToDives(
+              (data.content.executiveSummary as SummaryRow[]) ?? [],
+              normalisedDives
+            ),
+          },
+          orderedEpicKeys
+        );
         setContent(normalised);
         const openState: Record<string, boolean> = {};
         normalised.epicDeepDives.forEach((d) => {
@@ -562,6 +644,9 @@ export default function SteeringPage() {
     setDraggedRowIdx(index);
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", `${index}`);
+    // Show the whole row under the cursor, not just the grip that starts the drag
+    const row = (e.currentTarget as HTMLElement).closest("[data-drag-row]");
+    if (row) e.dataTransfer.setDragImage(row, 16, 16);
   }
 
   function handleRowDragOver(e: React.DragEvent, index: number) {
@@ -702,11 +787,16 @@ export default function SteeringPage() {
       ghost.style.alignItems = "center";
       ghost.style.gap = "8px";
       ghost.style.zIndex = "99999";
-      ghost.innerHTML = `
-        <span style="color: #6b7280; font-size: 14px;">⋮⋮</span>
-        <span>${index + 2}. ${dive.epicName}</span>
-        <span style="font-family: monospace; font-size: 10px; background: #f3e8ff; color: #7e22ce; padding: 2px 6px; border-radius: 4px; font-weight: normal;">${dive.epicKey}</span>
-      `;
+      const grip = document.createElement("span");
+      grip.style.cssText = "color: #6b7280; font-size: 14px;";
+      grip.textContent = "⋮⋮";
+      const name = document.createElement("span");
+      name.textContent = `2.${index + 1} ${dive.epicName}`;
+      const key = document.createElement("span");
+      key.style.cssText =
+        "font-family: monospace; font-size: 10px; background: #f3e8ff; color: #7e22ce; padding: 2px 6px; border-radius: 4px; font-weight: normal;";
+      key.textContent = dive.epicKey;
+      ghost.append(grip, name, key);
       document.body.appendChild(ghost);
       e.dataTransfer.setDragImage(ghost, 20, 18);
       setTimeout(() => {
@@ -780,10 +870,10 @@ export default function SteeringPage() {
   const availableEpics = allEpics.filter((e) => !usedEpicKeys.has(e.key));
 
   const isDraggingAnyEpic = draggedEpicIdx !== null;
-  const otherWorkstreamsSectionNum = content ? content.epicDeepDives.length + 2 : 2;
-  const collabSectionNum = content
-    ? content.epicDeepDives.length + 2 + (content.hideOtherWorkstreams ? 0 : 1)
-    : 3;
+  // Deep Dive into Epics is section 2 only when it has epics, so later sections shift up otherwise
+  const hasDeepDives = (content?.epicDeepDives.length ?? 0) > 0;
+  const otherWorkstreamsSectionNum = hasDeepDives ? 3 : 2;
+  const collabSectionNum = otherWorkstreamsSectionNum + (content?.hideOtherWorkstreams ? 0 : 1);
 
   return (
     <div className="p-8 max-w-5xl mx-auto">
@@ -892,36 +982,86 @@ export default function SteeringPage() {
           </div>
 
           {/* Epics List */}
-          <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-            {discoveredEpics.map((epic) => {
+          <div className="flex items-center justify-end mb-2">
+            <span className="text-xs text-gray-400">Drag by grip handle ⋮⋮ to reorder</span>
+          </div>
+
+          {draggedPickIdx !== null && discoveredEpics[draggedPickIdx] && (
+            <div className="mb-3 py-2 px-4 bg-purple-50 border border-purple-200 text-purple-900 rounded-lg text-xs flex items-center justify-between shadow-xs animate-in fade-in duration-150">
+              <div className="flex items-center gap-2">
+                <GripVertical size={14} className="text-purple-600 animate-pulse" />
+                <span>
+                  Moving: <strong>{discoveredEpics[draggedPickIdx].name}</strong>. Drag over any slot to place.
+                </span>
+              </div>
+              <span className="text-[11px] text-purple-600 bg-purple-100 px-2 py-0.5 rounded font-medium">
+                Release to place
+              </span>
+            </div>
+          )}
+
+          <div className="max-h-96 overflow-y-auto pr-1">
+            {discoveredEpics.map((epic, i) => {
               const isSelected = selectedEpicKeys.includes(epic.key);
+              const isBeingDragged = draggedPickIdx === i;
+              const isDraggingAny = draggedPickIdx !== null;
+              const isDropTarget = dragOverPickIdx === i && draggedPickIdx !== null && draggedPickIdx !== i;
               return (
-                <div
-                  key={epic.key}
-                  onClick={() => toggleEpicSelection(epic.key)}
-                  className={`flex items-center gap-3 p-3 rounded-lg border cursor-pointer transition select-none ${
-                    isSelected
-                      ? "border-purple-300 bg-purple-50/50 hover:bg-purple-50"
-                      : "border-gray-200 bg-white hover:bg-gray-50 opacity-70"
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={isSelected}
-                    onChange={() => {}}
-                    className="w-4 h-4 rounded text-purple-600 focus:ring-purple-500 border-gray-300 cursor-pointer pointer-events-none"
-                  />
-                  <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-white border border-gray-200 text-gray-700">
-                    {epic.key}
-                  </span>
-                  <span className="flex-1 text-sm font-medium text-gray-800">
-                    {epic.name}
-                  </span>
-                  {typeof epic.issueCount === "number" && (
-                    <span className="text-xs text-gray-400 bg-gray-100 px-2 py-0.5 rounded-full">
-                      {epic.issueCount} {epic.issueCount === 1 ? "issue" : "issues"}
-                    </span>
+                <div key={epic.key} className="relative">
+                  {/* High-visibility insertion slot indicator above card */}
+                  {isDropTarget && (
+                    <div className="relative my-2 py-1 transition-all duration-150 animate-in fade-in zoom-in-95">
+                      <div className="h-1.5 w-full bg-gradient-to-r from-purple-600 via-indigo-600 to-purple-600 rounded-full shadow-lg ring-4 ring-purple-200 animate-pulse" />
+                      <div className="absolute left-1/2 -translate-x-1/2 -top-2.5 z-10 bg-purple-600 text-white text-[11px] font-bold px-3 py-0.5 rounded-full shadow-md flex items-center gap-1.5 whitespace-nowrap">
+                        <ArrowDown size={11} className="animate-bounce" />
+                        <span>Place here (Position {i + 1})</span>
+                      </div>
+                    </div>
                   )}
+                  <div
+                    onDragOver={(e) => handlePickDragOver(e, i)}
+                    onDrop={(e) => handlePickDrop(e, i)}
+                    onClick={() => toggleEpicSelection(epic.key)}
+                    className={`flex items-center gap-3 p-3 mb-2 rounded-lg border cursor-pointer transition-all duration-150 select-none ${
+                      isBeingDragged
+                        ? "opacity-25 border-dashed border-2 border-purple-400 bg-purple-50/20 scale-[0.98]"
+                        : isDropTarget
+                        ? "border-2 border-purple-500 bg-purple-50/70 shadow-lg ring-4 ring-purple-100 scale-[1.01]"
+                        : isDraggingAny
+                        ? "opacity-50 border-gray-200 bg-white"
+                        : isSelected
+                        ? "border-purple-300 bg-purple-50/50 hover:bg-purple-50"
+                        : "border-gray-200 bg-white hover:bg-gray-50 opacity-70"
+                    }`}
+                  >
+                    <div
+                      draggable
+                      onDragStart={(e) => handlePickDragStart(e, i)}
+                      onDragEnd={resetPickDrag}
+                      onClick={(e) => e.stopPropagation()}
+                      className="text-gray-300 hover:text-gray-600 cursor-grab active:cursor-grabbing p-1 -ml-1 transition flex-shrink-0"
+                      title="Drag to reposition epic"
+                    >
+                      <GripVertical size={16} />
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => {}}
+                      className="w-4 h-4 rounded text-purple-600 focus:ring-purple-500 border-gray-300 cursor-pointer pointer-events-none"
+                    />
+                    <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-white border border-gray-200 text-gray-700">
+                      {epic.key}
+                    </span>
+                    <span className="flex-1 text-sm font-medium text-gray-800">
+                      {epic.name}
+                    </span>
+                    {typeof epic.issueCount === "number" && (
+                      <span className="text-xs text-gray-400 bg-gray-100 px-2 py-0.5 rounded-full">
+                        {epic.issueCount} {epic.issueCount === 1 ? "issue" : "issues"}
+                      </span>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -1039,11 +1179,9 @@ export default function SteeringPage() {
               {content.executiveSummary.map((row, i) => (
                 <div
                   key={i}
-                  draggable
-                  onDragStart={(e) => handleRowDragStart(e, i)}
+                  data-drag-row
                   onDragOver={(e) => handleRowDragOver(e, i)}
                   onDrop={(e) => handleRowDrop(e, i)}
-                  onDragEnd={handleRowDragEnd}
                   className={`flex items-start gap-2 p-2 border rounded-lg transition-all ${
                     draggedRowIdx === i
                       ? "opacity-40 bg-gray-50 border-dashed border-gray-400"
@@ -1053,6 +1191,9 @@ export default function SteeringPage() {
                   }`}
                 >
                   <div
+                    draggable
+                    onDragStart={(e) => handleRowDragStart(e, i)}
+                    onDragEnd={handleRowDragEnd}
                     className="text-gray-300 hover:text-gray-600 cursor-grab active:cursor-grabbing p-1 mt-1 transition flex-shrink-0"
                     title="Drag to reposition"
                   >
@@ -1074,7 +1215,7 @@ export default function SteeringPage() {
           {/* ── Epic Deep Dives ──────────────────────────────────────────── */}
           <div className="flex items-center justify-between mb-3">
             <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-widest">
-              2. Epic Deep Dives ({content.epicDeepDives.length})
+              {hasDeepDives ? "2. " : ""}Deep Dive into Epics ({content.epicDeepDives.length})
             </h3>
             <span className="text-xs text-gray-400">
               Drag by grip handle ⋮⋮ to reorder
@@ -1109,17 +1250,14 @@ export default function SteeringPage() {
                     <div className="h-1.5 w-full bg-gradient-to-r from-purple-600 via-indigo-600 to-purple-600 rounded-full shadow-lg ring-4 ring-purple-200 animate-pulse" />
                     <div className="absolute left-1/2 -translate-x-1/2 -top-2.5 z-10 bg-purple-600 text-white text-[11px] font-bold px-3 py-0.5 rounded-full shadow-md flex items-center gap-1.5 whitespace-nowrap">
                       <ArrowDown size={11} className="animate-bounce" />
-                      <span>Place here (Position {i + 2})</span>
+                      <span>Place here (Position 2.{i + 1})</span>
                     </div>
                   </div>
                 )}
 
                 <div
-                  draggable
-                  onDragStart={(e) => handleEpicDragStart(e, i)}
                   onDragOver={(e) => handleEpicDragOver(e, i)}
                   onDrop={(e) => handleEpicDrop(e, i)}
-                  onDragEnd={handleEpicDragEnd}
                   className={`bg-white border rounded-xl mb-3 overflow-hidden transition-all duration-150 ${
                     isBeingDragged
                       ? "opacity-25 border-dashed border-2 border-purple-400 bg-purple-50/20 scale-[0.98]"
@@ -1133,6 +1271,9 @@ export default function SteeringPage() {
                 {/* Header */}
                 <div className="flex items-center justify-between px-5 py-3 bg-gray-50 border-b border-gray-100">
                   <div
+                    draggable
+                    onDragStart={(e) => handleEpicDragStart(e, i)}
+                    onDragEnd={handleEpicDragEnd}
                     className="text-gray-300 hover:text-gray-600 cursor-grab active:cursor-grabbing p-1 mr-1 transition flex-shrink-0"
                     title="Drag to reposition epic"
                   >
@@ -1144,7 +1285,7 @@ export default function SteeringPage() {
                   >
                     {isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
                     <span className="text-xs font-semibold text-gray-500 uppercase tracking-widest">
-                      {i + 2}. {dive.epicName} — Deep Dive
+                      2.{i + 1} {dive.epicName}
                     </span>
                     <span className="text-xs text-gray-400 font-mono">{dive.epicKey}</span>
                     {dive.sprintProgress.length > 0 && (
@@ -1320,7 +1461,7 @@ export default function SteeringPage() {
                 />
                 <span>
                   {dragOverEpicIdx === content.epicDeepDives.length
-                    ? `Place at end of list (Position ${content.epicDeepDives.length + 1})`
+                    ? `Place at end of list (Position 2.${content.epicDeepDives.length + 1})`
                     : "Drop here to move to end of list"}
                 </span>
               </div>

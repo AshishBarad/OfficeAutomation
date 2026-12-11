@@ -1,7 +1,7 @@
 // Shared type definitions for AI-based steering content generation.
-// Both azure-ai.ts and openai-ai.ts implement these interfaces.
+// Shared by the steering AI providers.
 
-export type StatusType = 'on-track' | 'managed-risk' | 'escalation' | 'planned';
+export type StatusType = 'on-track' | 'managed-risk' | 'escalation' | 'planned' | 'live';
 
 export interface SummaryRow {
   epicKey?: string;
@@ -47,11 +47,12 @@ export interface SprintBundle {
     key: string;
     summary: string;
     status: string;
+    description?: unknown;
     stories: Array<{
-      issue: { key: string; fields: { summary: string; status: { name: string }; issuetype: { name: string } } };
-      subIssues: Array<{ key: string; fields: { summary: string; status: { name: string } } }>;
+      issue: { key: string; fields: { summary: string; status: { name: string }; issuetype: { name: string }; description?: unknown } };
+      subIssues: Array<{ key: string; fields: { summary: string; status: { name: string }; description?: unknown } }>;
     }>;
-    orphanIssues: Array<{ key: string; fields: { summary: string; status: { name: string } } }>;
+    orphanIssues: Array<{ key: string; fields: { summary: string; status: { name: string }; description?: unknown } }>;
   }>;
   noEpic: Array<{ key: string; fields: { summary: string } }>;
 }

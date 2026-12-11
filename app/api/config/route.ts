@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { readConfig, writeConfig, AppConfig } from "@/lib/config";
+import { isValidCopilotModel } from "@/lib/copilot-models";
 
 export async function GET() {
   try {
@@ -37,6 +38,14 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const existing = readConfig();
+
+    if (body.steering?.aiProvider !== undefined &&
+        body.steering.aiProvider !== "auto" && body.steering.aiProvider !== "copilot") {
+      return NextResponse.json({ success: false, error: "Invalid steering AI provider" }, { status: 400 });
+    }
+    if (body.steering?.copilotModel !== undefined && !isValidCopilotModel(body.steering.copilotModel)) {
+      return NextResponse.json({ success: false, error: "Invalid Copilot model" }, { status: 400 });
+    }
 
     // Merge — keep existing tokens if masked values are sent back
     const merged: AppConfig = {
